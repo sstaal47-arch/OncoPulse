@@ -357,6 +357,13 @@
 
     #ttsBar { min-width: 0; width: calc(100vw - 32px); padding: 10px 12px; gap: 10px; }
     #ttsBar.visible { bottom: 16px; }
+    #ttsBar:not(.visible) { bottom: -160px; }
+    /* Phone: title + close on the first row, controls on the second */
+    #ttsBar { flex-wrap: wrap; row-gap: 8px; }
+    #ttsBar .tts-info { flex: 1 1 0; }
+    #ttsBar .tts-close { order: 1; }
+    #ttsBar .tts-controls { order: 2; flex: 1 0 100%; min-width: 0; }
+    #ttsBar .tts-voice { flex: 1 1 0; width: 0; max-width: none; min-width: 0; }
   }
 
   .tts-info { flex: 1; min-width: 0; }
@@ -373,6 +380,7 @@
   .tts-btn.primary { width: 34px; height: 34px; background: var(--accent); border-color: var(--accent); color: #000; border-radius: 9px; }
   .tts-btn.primary:hover { background: #00e0bb; }
   .tts-speed { background: var(--surface2); border: 1px solid var(--border); border-radius: 5px; padding: 4px 7px; color: var(--text-muted); font-family: 'DM Mono', monospace; font-size: 9px; cursor: pointer; outline: none; }
+  .tts-voice { max-width: 120px; text-overflow: ellipsis; }
   .tts-close { width: 22px; height: 22px; border: none; background: transparent; color: var(--text-dim); font-size: 15px; cursor: pointer; display: flex; align-items: center; justify-content: center; transition: color .15s; flex-shrink: 0; }
   .tts-close:hover { color: var(--accent3); }
 
@@ -942,6 +950,9 @@
       <option value="1.5">1.5×</option>
       <option value="1.8">1.8×</option>
     </select>
+    <select class="tts-speed tts-voice" id="ttsVoiceSelect" onchange="ttsSetVoice(this.value)" title="Reading voice" aria-label="Reading voice">
+      <option value="">Auto voice</option>
+    </select>
   </div>
   <button class="tts-close" onclick="ttsStop()">✕</button>
 </div>
@@ -1264,6 +1275,66 @@ function clearAllDeleted() {
 // ─── TTS ──────────────────────────────────────────────────────────────────────
 const tts = { queue: [], idx: 0, utterance: null, paused: false, rate: 1.0, singleId: null };
 
+// ─── Voice selection ───
+// Web pages can't read the voice chosen in iOS Settings → Accessibility →
+// Spoken Content, so pick the best installed English voice automatically
+// (Premium > Enhanced > other) and let the reader override it from the menu.
+// The choice is remembered on this device.
+const VOICE_KEY = 'oncopulse_tts_voice';
+const NOVELTY_VOICES = /\b(albert|bad news|bahh|bells|boing|bubbles|cellos|deranged|good news|hysterical|jester|organ|superstar|trinoids|whisper|wobble|zarvox|grandma|grandpa|eddy|flo|reed|rocko|sandy|shelley)\b/;
+
+function voiceScore(v) {
+  const n = (v.name + ' ' + (v.voiceURI || '')).toLowerCase();
+  let s = 0;
+  if (n.includes('premium')) s += 60;
+  else if (n.includes('enhanced')) s += 45;
+  if (/natural|neural/.test(n)) s += 50;      // Edge "Microsoft ... Online (Natural)"
+  if (n.startsWith('google')) s += 25;        // Chrome's online voices
+  if (NOVELTY_VOICES.test(n)) s -= 100;
+  if (v.lang.replace('_', '-') === 'en-US') s += 5;
+  if (v.default) s += 3;
+  return s;
+}
+
+function englishVoices() {
+  const seen = new Set();
+  return (window.speechSynthesis?.getVoices() || [])
+    .filter(v => /^en([-_]|$)/i.test(v.lang))
+    .filter(v => !seen.has(v.voiceURI) && seen.add(v.voiceURI))
+    .sort((a, b) => voiceScore(b) - voiceScore(a) || a.name.localeCompare(b.name));
+}
+
+function ttsVoice() {
+  const voices = englishVoices();
+  const saved = lsGet(VOICE_KEY);
+  return (saved && voices.find(v => v.voiceURI === saved)) || voices[0] || null;
+}
+
+function populateVoiceMenu() {
+  const sel = document.getElementById('ttsVoiceSelect');
+  if (!sel) return;
+  const voices = englishVoices();
+  const saved = lsGet(VOICE_KEY) || '';
+  const best = voices[0];
+  sel.innerHTML = `<option value="">Auto${best ? ' (' + best.name + ')' : ''}</option>` +
+    voices.map(v => {
+      const region = v.lang.split(/[-_]/)[1];
+      const label = v.name + (region ? ` · ${region}` : '');
+      return `<option value="${v.voiceURI.replace(/"/g, '&quot;')}">${label.replace(/</g, '&lt;')}</option>`;
+    }).join('');
+  sel.value = voices.some(v => v.voiceURI === saved) ? saved : '';
+}
+
+function ttsSetVoice(uri) {
+  lsSet(VOICE_KEY, uri || null);
+  ttsRestartCurrent();
+}
+
+if (window.speechSynthesis) {
+  populateVoiceMenu();
+  window.speechSynthesis.addEventListener?.('voiceschanged', populateVoiceMenu);
+}
+
 function articleToSpeech(a) {
   const parts = [`${a.title}.`, `Published in ${a.journal}.`];
   if (a.abstract) parts.push(a.abstract);
@@ -1274,9 +1345,13 @@ function ttsSpeak(text, onEnd) {
   window.speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.rate = tts.rate; u.lang = 'en-US';
-  u.onend = onEnd || null;
-  u.onerror = e => { if (e.error !== 'interrupted') onEnd?.(); };
+  const voice = ttsVoice();
+  if (voice) { u.voice = voice; u.lang = voice.lang; }
+  // Safari fires end/error on cancel(), so ignore events from replaced utterances
+  u.onend = () => { if (tts.utterance === u) onEnd?.(); };
+  u.onerror = e => { if (tts.utterance === u && e.error !== 'interrupted' && e.error !== 'canceled') onEnd?.(); };
   tts.utterance = u;
+  tts.text = text; tts.onEnd = onEnd;
   tts.paused = false;
   document.getElementById('ttsPlayPauseBtn').textContent = '⏸';
   window.speechSynthesis.speak(u);
@@ -1356,10 +1431,17 @@ function ttsTogglePause() {
 
 function ttsSetSpeed(val) {
   tts.rate = parseFloat(val);
-  if (window.speechSynthesis.speaking && tts.queue.length) playQueueItem(tts.idx);
+  ttsRestartCurrent();
+}
+
+// Re-read the current article with the new speed or voice
+function ttsRestartCurrent() {
+  if (!tts.utterance || !window.speechSynthesis.speaking) return;
+  ttsSpeak(tts.text, tts.onEnd);
 }
 
 function ttsStop(quiet = false) {
+  tts.utterance = null;
   window.speechSynthesis.cancel();
   tts.queue = []; tts.singleId = null; tts.paused = false;
   document.querySelectorAll('.article-card').forEach(c => {
