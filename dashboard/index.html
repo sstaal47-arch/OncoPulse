@@ -887,6 +887,7 @@
     <button class="settings-btn" id="accountBtn" onclick="openAccount()">👤 Sign in</button>
     <a class="settings-btn" href="preferences.html" style="display:inline-block;text-decoration:none;">✉ Email Digest</a><button class="settings-btn" id="settingsBtn" onclick="toggleSettingsPanel()">⚙ Settings</button>
     <button class="read-all-btn" id="readAllBtn" onclick="toggleReadAll()">▶ Read All</button>
+    <button class="settings-btn" id="listenViewBtn" onclick="openListenView()" title="Plain page of these articles for Safari's Listen to Page">🎧 Listen view</button>
     <span class="live-dot" id="updateBadge">UPDATED</span>
   </div>
 </header>
@@ -1373,6 +1374,24 @@ function speakCard(articleId, btn) {
     btn.closest('.article-card').classList.remove('tts-active');
     hideTtsBar(); tts.singleId = null;
   });
+}
+
+// Plain reading page of the articles currently shown, for Safari's "Listen to Page"
+function openListenView() {
+  let cards = document.querySelectorAll('#articleList .article-card[data-uid]');
+  if (!cards.length) cards = document.querySelectorAll('.article-card[data-uid]');
+  const ids = Array.from(cards, c => c.dataset.uid)
+    .map(u => u.startsWith('pmid_') ? u.slice(5) : '~' + encodeURIComponent(u)).join(',');
+  const tab = document.querySelector('.disease-tab.active');
+  const disease = tab ? tab.childNodes[0].textContent.trim() : 'All';
+  const q = (document.getElementById('searchInput')?.value || '').trim();
+  const label = [
+    disease === 'All' ? 'All diseases' : disease,
+    currentTypeFilter !== 'all' && TYPE_BY_ID[currentTypeFilter]?.label,
+    q && `matching “${q}”`,
+  ].filter(Boolean).join(', ');
+  const url = 'listen.html?' + new URLSearchParams({ label }) + (ids ? '&ids=' + ids : '');
+  window.open(url, '_blank');
 }
 
 function toggleReadAll() {

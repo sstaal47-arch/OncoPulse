@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>OncoPulse — Listen</title>
+<!--
+  Plain reading page for Safari's "Listen to Page" (and Reader). The dashboard
+  opens it with ?ids=… (the articles currently shown, in order) and ?label=…
+  (a description of the filters). Without ids it lists the top full articles
+  by importance. Everything outside <article> is controls Safari skips.
+-->
+<style>
+  :root {
+    --bg: #0f1829; --surface: #162035; --border: #2a3d5c;
+    --accent: #4d9fff; --text: #f0f4ff; --text-muted: #8ea8cc;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font-family: Georgia, 'Times New Roman', serif; line-height: 1.6;
+    -webkit-text-size-adjust: 100%;
+  }
+  .wrap { max-width: 680px; margin: 0 auto; padding: 24px 16px 80px; }
+  .tools {
+    font-family: -apple-system, system-ui, sans-serif; font-size: 14px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 14px 16px; margin-bottom: 28px; color: var(--text-muted);
+  }
+  .tools p { margin: 0 0 10px; }
+  .tools strong { color: var(--text); }
+  .tools-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  .tools a, .tools button {
+    font: inherit; color: var(--accent); background: transparent; cursor: pointer;
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; text-decoration: none;
+  }
+  .tools a:hover, .tools button:hover { border-color: var(--accent); }
+  #copyMsg { font-size: 13px; }
+  article h1 { font-size: 26px; line-height: 1.25; margin: 0 0 6px; }
+  article .sub { color: var(--text-muted); margin: 0 0 32px; }
+  article section { border-top: 1px solid var(--border); padding-top: 22px; margin-top: 22px; }
+  article h2 { font-size: 19px; line-height: 1.35; margin: 0 0 6px; }
+  article .meta { color: var(--text-muted); font-style: italic; margin: 0 0 12px; }
+  article p { margin: 0 0 12px; font-size: 17px; }
+  .status { color: var(--text-muted); font-family: -apple-system, system-ui, sans-serif; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="tools" role="region" aria-label="Listening help">
+    <p><strong>To listen:</strong> in Safari, tap <strong>aA</strong> in the address bar (or the <strong>⋯</strong> page menu) → <strong>Listen to Page</strong>. It keeps playing with the phone locked and uses your Read &amp; Speak voice.</p>
+    <p>No address bar? You're in the home-screen app — tap <strong>Copy link</strong> and paste it into Safari.</p>
+    <div class="tools-row">
+      <a href="index.html">← Dashboard</a>
+      <button type="button" id="copyBtn">Copy link</button>
+      <span id="copyMsg" aria-live="polite"></span>
+    </div>
+  </div>
+
+  <article id="article">
+    <p class="status">Loading articles…</p>
+  </article>
+</div>
+
+<script>
+const TYPE_LABELS = {
+  phase3: 'Phase 3 trial', phase2: 'Phase 2 trial', phase1: 'Phase 1 trial',
+  randomized: 'Randomized trial', fda: 'FDA action', review: 'Review',
+};
+const DEFAULT_COUNT = 50;
+
+function decodeIds(param) {
+  if (!param) return null;
+  return param.split(',').filter(Boolean)
+    .map(x => x.startsWith('~') ? decodeURIComponent(x.slice(1)) : 'pmid_' + x);
+}
+
+// Abstract HTML → plain paragraphs, one per labelled section (BACKGROUND:, METHODS: …)
+function abstractParagraphs(html) {
+  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, 'text/html');
+  doc.querySelectorAll('br').forEach(b => b.replaceWith('\n'));
+  doc.querySelectorAll('p').forEach(p => p.append('\n\n'));
+  const text = doc.body.textContent.replace(/[ \t]+/g, ' ');
+  return text
+    .split(/\n\s*\n|\s(?=[A-Z][A-Z ,&/-]{3,40}:\s)/)
+    .map(s => s.trim()).filter(Boolean)
+    .map(s => {
+      const m = s.match(/^([A-Z][A-Z ,&/-]{3,40}):\s+([\s\S]*)$/);
+      return m ? { label: m[1].trim().toLowerCase().replace(/^./, c => c.toUpperCase()), body: m[2] }
+               : { label: null, body: s };
+    });
+}
+
+function el(tag, attrs, ...kids) {
+  const e = document.createElement(tag);
+  Object.entries(attrs || {}).forEach(([k, v]) => e.setAttribute(k, v));
+  kids.flat().forEach(k => e.append(k));
+  return e;
+}
+
+function formatDate(d) {
+  if (!d) return '';
+  const dt = new Date(d + (d.length === 10 ? 'T12:00:00' : ''));
+  return isNaN(dt) ? d : dt.toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
+async function main() {
+  const params = new URLSearchParams(location.search);
+  const article = document.getElementById('article');
+  let data;
+  try {
+    const r = await fetch('data.json?v=' + Date.now());
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    data = await r.json();
+  } catch (e) {
+    article.innerHTML = '';
+    article.append(el('p', { class: 'status' }, 'Could not load articles (' + e.message + ').'));
+    return;
+  }
+
+  const byUid = new Map(data.articles.map(a => [a.uid, a]));
+  const ids = decodeIds(params.get('ids'));
+  let list, label;
+  if (ids) {
+    list = ids.map(id => byUid.get(id)).filter(Boolean);
+    label = params.get('label') || 'Your current view';
+  } else {
+    list = data.articles
+      .filter(a => !a.kind || a.kind === 'article')
+      .sort((a, b) => (b.importance_score || 0) - (a.importance_score || 0))
+      .slice(0, DEFAULT_COUNT);
+    label = `Top ${list.length} articles by importance`;
+  }
+
+  const chars = list.reduce((n, a) => n + (a.title || '').length + (a.abstract || '').length, 0);
+  const minutes = Math.max(1, Math.round(chars / 14 / 60));   // ~14 characters per second of speech
+
+  article.innerHTML = '';
+  article.append(
+    el('h1', {}, `OncoPulse: week of ${data.week_label || ''}`.trim()),
+    el('p', { class: 'sub' }, `${label}. ${list.length} article${list.length === 1 ? '' : 's'}, about ${minutes} minute${minutes === 1 ? '' : 's'} of listening.`)
+  );
+
+  if (!list.length) {
+    article.append(el('p', {}, 'No articles to read. Go back to the dashboard and change the filters.'));
+    return;
+  }
+
+  list.forEach((a, i) => {
+    const meta = [a.journal, TYPE_LABELS[a.type], formatDate(a.pub_date)].filter(Boolean).join(' · ');
+    const sec = el('section', {},
+      el('h2', {}, `${i + 1}. ${a.title}`),
+      el('p', { class: 'meta' }, meta + '.')
+    );
+    const paras = a.abstract ? abstractParagraphs(a.abstract) : [];
+    if (!paras.length) sec.append(el('p', {}, 'No abstract available.'));
+    paras.forEach(p => sec.append(p.label ? el('p', {}, el('strong', {}, p.label + '. '), p.body) : el('p', {}, p.body)));
+    article.append(sec);
+  });
+  article.append(el('p', { class: 'sub' }, 'End of list.'));
+  document.title = `OncoPulse — ${label}`;
+}
+
+document.getElementById('copyBtn').addEventListener('click', async () => {
+  const msg = document.getElementById('copyMsg');
+  try { await navigator.clipboard.writeText(location.href); msg.textContent = 'Copied — paste into Safari.'; }
+  catch { msg.textContent = 'Copy failed — press and hold the address to copy it.'; }
+});
+
+main();
+</script>
+</body>
+</html>
