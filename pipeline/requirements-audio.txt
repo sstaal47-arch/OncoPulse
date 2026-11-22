@@ -1,0 +1,4 @@
+# Natural-voice audio job only (generate_audio.yml); versions tested locally
+kokoro-onnx==0.6.1
+lameenc==1.9.0
+requests>=2.32.0

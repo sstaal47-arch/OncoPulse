@@ -933,7 +933,7 @@
 <!-- Floating TTS Bar -->
 <div id="ttsBar">
   <div class="tts-info">
-    <div class="tts-now-label">▶ Now Reading</div>
+    <div class="tts-now-label" id="ttsNowLabel">▶ Now Reading</div>
     <div class="tts-title" id="ttsTitle">—</div>
     <div class="tts-progress-row">
       <div class="tts-track"><div class="tts-fill" id="ttsFill"></div></div>
@@ -1342,7 +1342,76 @@ function articleToSpeech(a) {
   return parts.join(' ');
 }
 
+// ─── Natural-voice (Kokoro) audio files ───
+// generate_audio.py makes MP3s for the top articles in each disease group and
+// lists them in manifest.json in Supabase Storage. Those play as files; every
+// other article uses the device voice.
+const AUDIO_BASE = 'https://bfzsgrrtxbucfkjanpfg.supabase.co/storage/v1/object/public/audio/';
+let AUDIO_FILES = {};
+
+async function loadAudioManifest() {
+  try {
+    const r = await fetch(AUDIO_BASE + 'manifest.json?v=' + Date.now());
+    if (r.ok) AUDIO_FILES = (await r.json()).files || {};
+  } catch { /* no audio yet: everything uses the device voice */ }
+}
+
+function audioUrl(a) {
+  const f = AUDIO_FILES[(a.uid || '').replace(/[^A-Za-z0-9_.-]/g, '_')];
+  return f ? AUDIO_BASE + f : null;
+}
+
+function ttsAudioEl() {
+  if (!tts.audio) { tts.audio = new Audio(); tts.audio.preload = 'auto'; }
+  return tts.audio;
+}
+
+// iOS only lets audio/speech start from a tap; prime both on the tap that
+// starts playback so Read All can switch between them later.
+const SILENT_WAV = 'data:audio/wav;base64,UklGRigAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQQAAACAgICA';
+function ttsUnlock() {
+  if (tts.unlocked) return;
+  tts.unlocked = true;
+  const el = ttsAudioEl();
+  el.src = SILENT_WAV;
+  el.play().catch(() => {});
+  try { const u = new SpeechSynthesisUtterance(' '); u.volume = 0; window.speechSynthesis.speak(u); } catch {}
+}
+
+function ttsIsPlaying() {
+  return tts.mode === 'file' ? !!(tts.audio && tts.audio.src && !tts.audio.ended && tts.current)
+                             : window.speechSynthesis.speaking;
+}
+
+function setNowLabel(natural) {
+  document.getElementById('ttsNowLabel').textContent = natural ? '▶ Now Reading · Natural voice' : '▶ Now Reading';
+}
+
+// Play an article: its Kokoro file if there is one, otherwise the device voice
+function ttsPlay(a, onEnd) {
+  const url = audioUrl(a);
+  if (!url) { setNowLabel(false); ttsSpeak(articleToSpeech(a), onEnd); return; }
+  window.speechSynthesis.cancel();
+  tts.utterance = null;
+  tts.mode = 'file';
+  const cur = { a, onEnd };
+  tts.current = cur;
+  tts.paused = false;
+  setNowLabel(true);
+  document.getElementById('ttsPlayPauseBtn').textContent = '⏸';
+  const el = ttsAudioEl();
+  const fallback = () => { if (tts.current === cur) { tts.current = null; setNowLabel(false); ttsSpeak(articleToSpeech(a), onEnd); } };
+  el.onended = () => { if (tts.current === cur) { tts.current = null; onEnd?.(); } };
+  el.onerror = fallback;
+  el.src = url;
+  el.playbackRate = tts.rate;
+  el.play().catch(e => { if (e.name !== 'AbortError') fallback(); });
+}
+
 function ttsSpeak(text, onEnd) {
+  tts.mode = 'speech';
+  tts.current = null;
+  if (tts.audio) tts.audio.pause();
   window.speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.rate = tts.rate; u.lang = 'en-US';
@@ -1361,7 +1430,8 @@ function ttsSpeak(text, onEnd) {
 function speakCard(articleId, btn) {
   const a = ARTICLES.find(x => x.uid === articleId);
   if (!a) return;
-  if (tts.singleId === articleId && window.speechSynthesis.speaking) { ttsTogglePause(); return; }
+  if (tts.singleId === articleId && ttsIsPlaying()) { ttsTogglePause(); return; }
+  ttsUnlock();
   ttsStop(true);
   tts.singleId = articleId;
   tts.queue = [];
@@ -1369,7 +1439,7 @@ function speakCard(articleId, btn) {
   btn.closest('.article-card').classList.add('tts-active');
   btn.classList.add('speaking'); btn.textContent = '⏸';
   showTtsBar(a, 1, 1);
-  ttsSpeak(articleToSpeech(a), () => {
+  ttsPlay(a, () => {
     btn.classList.remove('speaking'); btn.textContent = '🔊';
     btn.closest('.article-card').classList.remove('tts-active');
     hideTtsBar(); tts.singleId = null;
@@ -1395,7 +1465,8 @@ function openListenView() {
 }
 
 function toggleReadAll() {
-  if (window.speechSynthesis.speaking || tts.queue.length > 0) { ttsStop(); return; }
+  if (ttsIsPlaying() || tts.queue.length > 0) { ttsStop(); return; }
+  ttsUnlock();
   const cards = document.querySelectorAll('.article-card[data-uid]');
   if (!cards.length) return;
   tts.queue = Array.from(cards).map(el => ARTICLES.find(a => a.uid === el.dataset.uid)).filter(Boolean);
@@ -1418,7 +1489,7 @@ function playQueueItem(idx) {
     if (btn) { btn.classList.add('speaking'); btn.textContent = '⏸'; }
   }
   showTtsBar(a, idx + 1, tts.queue.length);
-  ttsSpeak(articleToSpeech(a), () => {
+  ttsPlay(a, () => {
     if (card) {
       card.classList.remove('tts-active');
       const btn = card.querySelector('.speak-btn');
@@ -1444,12 +1515,19 @@ function ttsPrev() {
 
 function ttsTogglePause() {
   const btn = document.getElementById('ttsPlayPauseBtn');
+  if (tts.mode === 'file' && tts.current) {
+    const el = ttsAudioEl();
+    if (tts.paused) { el.play().catch(() => {}); tts.paused = false; btn.textContent = '⏸'; }
+    else { el.pause(); tts.paused = true; btn.textContent = '▶'; }
+    return;
+  }
   if (tts.paused) { window.speechSynthesis.resume(); tts.paused = false; btn.textContent = '⏸'; }
   else { window.speechSynthesis.pause(); tts.paused = true; btn.textContent = '▶'; }
 }
 
 function ttsSetSpeed(val) {
   tts.rate = parseFloat(val);
+  if (tts.mode === 'file' && tts.audio) { tts.audio.playbackRate = tts.rate; return; }
   ttsRestartCurrent();
 }
 
@@ -1461,6 +1539,8 @@ function ttsRestartCurrent() {
 
 function ttsStop(quiet = false) {
   tts.utterance = null;
+  tts.current = null;
+  if (tts.audio) tts.audio.pause();
   window.speechSynthesis.cancel();
   tts.queue = []; tts.singleId = null; tts.paused = false;
   document.querySelectorAll('.article-card').forEach(c => {
@@ -2803,6 +2883,7 @@ async function cloudBoot() {
     ARTICLES = (data.articles || []).filter(a => !deletedUids[a.uid]);
     renderLayout(data);
     updateDeletedBadge();
+    loadAudioManifest();
   } catch(e) {
     document.getElementById('mainContent').innerHTML = `
       <div class="error-box">

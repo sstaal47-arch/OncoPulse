@@ -1,0 +1,8 @@
+{
+  "_comment": "Natural-voice (Kokoro) audio made by pipeline/generate_audio.py after each weekly update. top_per_group: how many of the highest-ranked articles in each disease group get audio; every other article uses the device voice. keep_weeks: how many weeks of audio stay in Supabase storage. voice: a Kokoro voice id (af_heart = 'Heart', US English female).",
+  "top_per_group": 10,
+  "keep_weeks": 4,
+  "voice": "af_heart",
+  "speed": 1.0,
+  "bucket": "audio"
+}

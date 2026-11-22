@@ -31,6 +31,8 @@ Every Monday at 6:00 AM UTC, GitHub Actions:
 | Sign-in with email (code or link) | 👤 Sign in | Supabase Auth + `user_settings` |
 | Add any PubMed journal | ⚙ Settings → Add a journal | Your settings + shared `added_journals` list |
 | Weekly email digest, one email per disease site | ✉ Email Digest (`preferences.html`) | Supabase `subscribers` |
+| Read aloud: natural Kokoro voice for the top 10 per disease group, device voice (with a voice menu) for the rest | 🔊 / ▶ Read All | Supabase Storage bucket `audio` (last 4 weeks) |
+| Listen view: plain page of the current articles for Safari's Listen to Page | 🎧 Listen view (`listen.html`) | — |
 
 ---
 
@@ -87,6 +89,18 @@ Subscriber data lives in a Supabase table locked down with row-level security. T
 Sending is a separate workflow, `.github/workflows/send_digests.yml`. It starts when the weekly update finishes successfully, waits 30 minutes, checks out the freshly committed `data.json`, and runs `pipeline/send_digests.py`. If any email fails to send, the step fails (red in Actions) and the run summary lists the Resend error.
 
 **Testing:** **Actions → OncoPulse Digest Emails → Run workflow**, with your own (already subscribed) address in *test_to*. That sends only your emails, for the sites and counts you saved, with no 30-minute wait. Locally, `python pipeline/send_digests.py --dry-run` writes HTML previews to `digest_preview/` without sending anything.
+
+---
+
+## Natural-Voice Audio
+
+After each weekly update, `.github/workflows/generate_audio.yml` runs `pipeline/generate_audio.py`. It takes the 10 highest-ranked articles in each disease group (by `importance_score`, the same groups as the dashboard's disease tabs), reads each title, journal and abstract with the open-source [Kokoro](https://github.com/thewh1teagle/kokoro-onnx) model in the **Heart** voice, and uploads MP3s to the public Supabase Storage bucket `audio`, one folder per week. `manifest.json` in the bucket lists every article with audio; the dashboard's 🔊 and ▶ Read All play those files (the playback bar shows "Natural voice") and use the device's speech voice for everything else.
+
+- **Settings** are in `pipeline/audio_settings.json`: `top_per_group` (10), `keep_weeks` (4), `voice` (`af_heart`) and `speed`.
+- **Timing:** it starts when the weekly update finishes, so the dashboard and digests never wait for it. Articles become playable in rank order as their files are uploaded (about 110 clips, roughly 2.5 hours of audio a week).
+- **Storage:** folders older than `keep_weeks` are deleted on each run, so the bucket holds about 200 MB. The bucket is created automatically on the first run, using the existing `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` secrets.
+- **Re-running** (Actions → OncoPulse Natural Voice Audio → Run workflow) skips files already made for the week.
+- **Local test:** `python pipeline/generate_audio.py --out-dir /tmp/audio --limit 3` (needs `pip install -r pipeline/requirements-audio.txt` and the two model files in `pipeline/.kokoro/`, or `KOKORO_MODEL_DIR`). `--dry-run` lists the selected articles.
 
 ---
 
@@ -307,11 +321,15 @@ oncopulse/
 │   ├── fetch_and_summarize.py   # Main pipeline script
 │   ├── send_digests.py          # Weekly email digest sender
 │   ├── disease_groups.json      # Broad disease-site taxonomy (shared with preferences.html)
+│   ├── generate_audio.py        # Natural-voice (Kokoro) audio for the top articles
+│   ├── audio_settings.json      # Top N per group, weeks kept, voice
 │   ├── requirements.txt
+│   ├── requirements-audio.txt   # Audio job only
 │   └── .cache/                  # Auto-created, cached summaries
 ├── dashboard/
 │   ├── index.html               # The web dashboard (incl. sign-in, sync, add-a-journal)
 │   ├── preferences.html         # Email digest subscribe/manage page
+│   ├── listen.html              # Plain reading page for Safari's Listen to Page
 │   └── data.json                # Generated weekly by pipeline
 ├── supabase/
 │   ├── 002_per_site_top_n.sql            # Per-site digest counts
@@ -322,7 +340,8 @@ oncopulse/
 ├── .github/
 │   └── workflows/
 │       ├── weekly_update.yml    # GitHub Actions schedule (literature pipeline)
-│       └── send_digests.yml     # Digest emails, 30 min after the weekly update
+│       ├── send_digests.yml     # Digest emails, 30 min after the weekly update
+│       └── generate_audio.yml   # Natural-voice audio, after the weekly update
 └── README.md
 ```
 
