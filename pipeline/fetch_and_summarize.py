@@ -15,6 +15,8 @@ import math
 import time
 import hashlib
 import hmac
+import html
+import unicodedata
 import logging
 import argparse
 from datetime import datetime, timedelta, date
@@ -489,6 +491,23 @@ def _xml_text(el, path: str, default: str = "") -> str:
     found = el.find(path)
     return (found.text or "").strip() if found is not None else default
 
+def _pubmed_ids(art) -> tuple:
+    """(DOI, PII) of a PubmedArticle; empty strings when absent. Reads only the
+    article's own ID list, not the IDs of the papers it cites."""
+    doi = pii = ""
+    for aid in art.findall("PubmedData/ArticleIdList/ArticleId"):
+        kind = aid.get("IdType")
+        if kind == "doi" and not doi:
+            doi = (aid.text or "").strip()
+        elif kind == "pii" and not pii:
+            pii = (aid.text or "").strip()
+    if not doi:
+        for el in art.findall(".//Article/ELocationID"):
+            if el.get("EIdType") == "doi" and el.text:
+                doi = el.text.strip()
+                break
+    return normalize_doi(doi), normalize_pii(pii)
+
 def fetch_pubmed(days_back: int, max_ids: int = 1000, term: str = ONCOLOGY_QUERY,
                  what: str = "PubMed") -> list:
     mindate = (date.today() - timedelta(days=days_back)).strftime("%Y/%m/%d")
@@ -572,6 +591,7 @@ def fetch_pubmed(days_back: int, max_ids: int = 1000, term: str = ONCOLOGY_QUERY
                 pub_date = f"{year} {month}".strip()
 
                 pub_types = [(pt.text or "") for pt in art.findall(".//PublicationType")]
+                doi, pii = _pubmed_ids(art)
 
                 uid = f"pmid_{pmid}"
                 full_text = title + " " + abstract
@@ -580,6 +600,8 @@ def fetch_pubmed(days_back: int, max_ids: int = 1000, term: str = ONCOLOGY_QUERY
                 articles.append({
                     "uid":         uid,
                     "pmid":        pmid,
+                    "doi":         doi,
+                    "pii":         pii,
                     "title":       title,
                     "abstract":    abstract,
                     "journal":     journal,
@@ -751,6 +773,8 @@ def fetch_rss(days_back: int) -> list:
                 articles.append({
                     "uid":         uid,
                     "pmid":        "",
+                    "doi":         _entry_doi(entry),
+                    "pii":         _entry_pii(entry),
                     "title":       title,
                     "abstract":    summary,
                     "journal":     journal_name,
@@ -770,14 +794,103 @@ def fetch_rss(days_back: int) -> list:
     return articles
 
 # ─── Deduplication ────────────────────────────────────────────────────────────
+# The same paper often arrives twice: once from the journal's RSS feed and once
+# from PubMed. Match on DOI or publisher PII first, then on a normalized title,
+# and merge each duplicate into a single record (the PubMed one when present).
+DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>?#&]+)", re.I)
+# Elsevier PII in a link: Lancet "…/PIIS0140-6736(25)01234-5/…", Cell "…/fulltext/S1535-6108(26)00431-9"
+PII_RE = re.compile(r"(?:PII|/)(S\d{4}-?\d{3}[\dX]\(\d{2}\)\d{5}-[\dX])", re.I)
+NATURE_ARTICLE_RE = re.compile(r"nature\.com/articles/([a-z0-9.\-]+)", re.I)
+
+def normalize_doi(doi: str) -> str:
+    doi = (doi or "").strip().lower()
+    doi = re.sub(r"^(https?://(dx\.)?doi\.org/|doi:\s*)", "", doi)
+    return doi.rstrip(".,;)")
+
+def normalize_pii(pii: str) -> str:
+    """Elsevier PII, letters and digits only: 'S0140-6736(25)01234-5' -> 's0140673625012345'."""
+    return re.sub(r"[^a-z0-9]", "", (pii or "").lower())
+
+def _entry_doi(entry) -> str:
+    """DOI of an RSS entry from its metadata (prism:doi, dc:identifier, id) or its link."""
+    for key in ("prism_doi", "dc_identifier", "id", "guid", "link"):
+        val = entry.get(key) or ""
+        m = DOI_RE.search(val)
+        if m:
+            return normalize_doi(m.group(1))
+    # Nature links carry the DOI suffix: nature.com/articles/s43018-025-01234-5
+    m = NATURE_ARTICLE_RE.search(entry.get("link") or "")
+    if m:
+        return normalize_doi("10.1038/" + m.group(1))
+    return ""
+
+def _entry_pii(entry) -> str:
+    """Elsevier PII from a Lancet/Cell/EJC-style link (…/article/PIIS0140-6736(25)…)."""
+    for key in ("link", "id", "guid"):
+        m = PII_RE.search(entry.get(key) or "")
+        if m:
+            return normalize_pii(m.group(1))
+    return ""
+
+def title_key(title: str) -> str:
+    """Title reduced to lowercase ASCII letters and digits, without HTML,
+    a leading '[Section]' label (Lancet feeds) or accents."""
+    t = html.unescape(re.sub(r"<[^>]+>", "", title or ""))
+    t = re.sub(r"^\s*\[[^\]]{1,40}\]\s*", "", t)
+    t = unicodedata.normalize("NFKD", t).encode("ascii", "ignore").decode()
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+
+MIN_PREFIX_MATCH = 40  # shortest title (in letters/digits) that may match as a prefix
+
+def _same_title(a: dict, b: dict) -> bool:
+    ka, kb = a["_tkey"], b["_tkey"]
+    if not ka or not kb:
+        return False
+    if ka == kb:
+        return True
+    # A subtitle added on one side only, e.g. JAMA's ": A Randomized Clinical Trial"
+    # in PubMed but not in the feed. Only within the same journal.
+    short, long_ = sorted((ka, kb), key=len)
+    return (len(short) >= MIN_PREFIX_MATCH and long_.startswith(short)
+            and a["_journal"] == b["_journal"])
+
+SOURCE_PRIORITY = {"pubmed": 0, "rss": 1, "fda": 2}
+
+def _merge(keep: dict, other: dict) -> None:
+    """Fill gaps in `keep` with what `other` knows (links, IDs, abstract)."""
+    for field in ("source_link", "pubmed_link", "pmid", "doi", "pii"):
+        if not keep.get(field) and other.get(field):
+            keep[field] = other[field]
+    if not keep.get("abstract") and other.get("abstract"):
+        keep["abstract"] = other["abstract"]
+
 def deduplicate(articles: list) -> list:
-    seen = {}
-    out  = []
-    for a in articles:
-        key = "".join(c.lower() for c in a["title"] if c.isalnum())[:80]
-        if key not in seen:
-            seen[key] = True
+    # Prefer PubMed records (PMID -> Altmetric score, full abstract) as the survivor
+    ordered = sorted(articles, key=lambda a: SOURCE_PRIORITY.get(a.get("source"), 9))
+    out, by_id, merged = [], {}, 0
+    for a in ordered:
+        a["_tkey"] = title_key(a.get("title", ""))
+        a["_journal"] = normalize_journal(a.get("journal", ""))
+        ids = [f"{k}:{a[k]}" for k in ("pmid", "doi", "pii") if a.get(k)]
+        match = next((by_id[i] for i in ids if i in by_id), None)
+        if match is None:
+            match = next((b for b in out if _same_title(a, b)), None)
+        if match is not None:
+            _merge(match, a)
+            merged += 1
+            log.debug("Duplicate merged: [%s] %s  ->  [%s] %s", a.get("source"),
+                      a.get("title"), match.get("source"), match.get("title"))
+        else:
+            match = a
             out.append(a)
+        for k in ("pmid", "doi", "pii"):
+            if match.get(k):
+                by_id.setdefault(f"{k}:{match[k]}", match)
+    for a in out:
+        a.pop("_tkey", None)
+        a.pop("_journal", None)
+    if merged:
+        log.info("Merged %d duplicate records (PubMed/journal feed overlap)", merged)
     return out
 
 # ─── Altmetric Scoring ────────────────────────────────────────────────────────
